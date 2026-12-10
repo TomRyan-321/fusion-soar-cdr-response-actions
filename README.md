@@ -7,11 +7,12 @@ A Falcon Fusion SOAR workflow that responds to AWS cloud detections (Falcon Clou
 - **Charlotte AI picks the response for every detection.** It gets a trimmed CloudTrail event, the detection's name and description, and a catalog of every response action and the event field its target comes from. It returns an action, a target and a confidence from 0 to 100. Nothing in the workflow is specific to a detection type, so new CDR rules need no change.
 - **Code checks every pick before anything runs.** The target must be the value of the field the catalog names (an AMI's `imageId`, a bucket's `bucketName`), and an undo's target must come from what the call changed. A failed call is never undone. Shared SSO roles and the root user are never contained. Anything that fails a check becomes an escalation.
 - **Exact undos of exposure and policy changes run automatically** at confidence 90 or above. Everything else that acts needs an analyst to approve it by email. Every result is commented on a Falcon case.
+- **The case carries Charlotte AI's assessment for the analyst:** a verdict (malicious, suspicious, likely benign or unclear), what happened, the facts in the event behind it, what's at risk and suggested next steps. What the chosen response does comes from the catalog, not the model. The approval email includes the verdict and summary.
 
 ```
 FCS cloud IOA detection (AWS)
   → Route (Python): made by CrowdStrike's own response role? → stop
-  → Charlotte AI LLM Completion (~1,100 tokens in / ~55 out): action, target, confidence
+  → Charlotte AI LLM Completion (~1,200 tokens in / ~230 out): assessment, then action, target, confidence
   → Check (Python): target is the catalog's field in the event, call succeeded, never SSO or root; else escalate
         └ skip (Informational or Low only) → stop, no case
   → Case (severity from the detection, the pick, its confidence and the check)
@@ -75,7 +76,7 @@ To turn escalations into actions, add the Store app to `ACTIONS` and `CATALOG` i
 
 ## Cost
 
-Every detection, except those made by the response role, costs one LLM call: about 1,100 input and 55 output tokens on GPT Latest. The input is mostly the action catalog, so it grows by about 30 tokens per action you add. The earlier design used no tokens for the 54 rules it routed in code, but needed a code change for every new rule or API call.
+Every detection, except those made by the response role, costs one LLM call: about 1,200 input and 230 output tokens on GPT Latest; about 175 of the output tokens are the assessment. The input is mostly the action catalog, so it grows by about 30 tokens per action you add. The earlier design used no tokens for the 54 rules it routed in code, but needed a code change for every new rule or API call.
 
 ## Prerequisites
 

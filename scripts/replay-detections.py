@@ -19,7 +19,7 @@ and GuardDuty configs in us-east-1; other accounts use the tenant's real configs
 Needs the same environment as deploy.py plus the Alerts: Read scope, and PyYAML.
 
 Usage: scripts/replay-detections.py [--no-detections] [--days N] [--models "Claude Latest,GPT Latest"]
-                                    [--repeat N] [samples.json]
+                                    [--repeat N] [--assessments] [samples.json]
 """
 import argparse
 import collections
@@ -39,7 +39,8 @@ TRIGGER_FIELDS = {"${Trigger.Detection.Name}": "name", "${Trigger.Detection.Seve
 DELETE = dict(method="DELETE", route="/workflows/entities/definitions/v1")
 REPORT = ("print('|'.join(['${WorkflowCustomVariable.Action}', '${WorkflowCustomVariable.Target}', "
           "'${WorkflowCustomVariable.Detail}', '${WorkflowCustomVariable.Port}', '${WorkflowCustomVariable.AutoRun}', "
-          "'${WorkflowCustomVariable.Confidence}', '${WorkflowCustomVariable.Check}']), end='')")
+          "'${WorkflowCustomVariable.Confidence}', '${WorkflowCustomVariable.Check}']) + '#ASSESSMENT#' + "
+          "r'''${WorkflowCustomVariable.Assessment}''', end='')")
 BOUND_APPS = {"IAM": "fecfb32861a14223ad131dd34210573a", "CLOUDTRAIL": "b101a6a0b042414a938aef201c2798c1",
               "GUARDDUTY": "fd069ff8dc6c4ea6a6137243e5bac6f7"}
 SAMPLE_ACCOUNT = "123456789012"
@@ -50,6 +51,7 @@ args.add_argument("--no-detections", action="store_true")
 args.add_argument("--days", type=float, default=1)
 args.add_argument("--models", help="comma-separated Charlotte model names; default: the workflow's")
 args.add_argument("--repeat", type=int, default=1, help="run each case this many times, to check consistency")
+args.add_argument("--assessments", action="store_true", help="print the assessment each run puts on the case")
 args = args.parse_args()
 
 auth = dict(client_id=os.environ["FALCON_CLIENT_ID"], client_secret=os.environ["FALCON_CLIENT_SECRET"],
@@ -148,10 +150,11 @@ try:
     for model, runs in ran.items():
         print(f"\n=== {model} ===")
         tally, bands, tokens, answers = collections.Counter(), collections.defaultdict(lambda: [0, 0]), [], collections.defaultdict(set)
+        versions = collections.Counter()
         for case, _, execution_id in runs:
             run = found.get(execution_id, {})
             acts = {a["node_id"]: a for a in run.get("activities") or []}
-            report = ((acts.get("Report") or {}).get("result") or {}).get("output_stdout", "")
+            report, _, assessment = ((acts.get("Report") or {}).get("result") or {}).get("output_stdout", "").partition("#ASSESSMENT#")
             if report:
                 action, target, detail, port, auto, confidence, check = (report.split("|") + [""] * 7)[:7]
             elif run.get("status") == "Completed":
@@ -172,9 +175,13 @@ try:
             used = (result.get("meta.prompt_tokens") or meta.get("prompt_tokens"), result.get("meta.completion_tokens") or meta.get("completion_tokens"))
             if used[0]:
                 tokens.append(used)
+            if meta.get("model_name") or result.get("meta.model_name"):
+                versions[meta.get("model_name") or result.get("meta.model_name")] += 1
             mark = {True: "ok   ", False: "WRONG", None: "     "}[ok]
             print(f"{mark} {case['name']} ({case['severity']})\n        {action} {target} {detail} {port if port not in ('0', '') else ''}"
                   f"| auto {auto} | confidence {confidence} | {check}" + (f" | {used[0]}+{used[1]} tokens" if used[0] else ""))
+            if args.assessments and assessment:
+                print("        " + assessment.replace("\n", "\n        "))
             if ok is False:
                 print(f"        expected: " + " or ".join(" ".join(map(str, x.values())) for x in case["expect"]))
                 completion = (result.get("FaaS") or {}).get("nlpassistantapi", {}).get("llminvocator_handler", {}).get("completion") \
@@ -183,7 +190,7 @@ try:
             for step, activity in acts.items():
                 if activity["status"] == "Failed":
                     print(f"        FAILED {step}: {activity.get('error_message')}")
-        print(f"\n{model}: {tally['right']} right, {tally['wrong']} wrong, {tally['unscored']} unscored")
+        print(f"\n{model}" + (f" ({', '.join(versions)})" if versions else "") + f": {tally['right']} right, {tally['wrong']} wrong, {tally['unscored']} unscored")
         for band, (right, total) in sorted(bands.items()):
             print(f"  confidence {band}: {right}/{total} right")
         if tokens:

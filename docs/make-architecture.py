@@ -49,7 +49,7 @@ box(330, 165, 300, 112, "Route (Python step)", ["Trims the CloudTrail event. Not
 box(660, 172, 370, 98, "Stop, no case", ["Made by the CrowdStrike response role", "(so containment is never undone), or the", "LLM picked skip (Informational or Low only)"], fill="#FFFFFF", title_color=DEEP)
 arrow(630, 221, 658, 221)
 
-box(330, 330, 300, 150, "Charlotte AI, then check (Python)", ["Picks action, target and confidence 0-100", "from the action catalog. ~1,100 in / 55 out.", "Check: target is the catalog's event field,", "the call succeeded, never SSO or root.", "Fails a check → escalate-human."], stripe=DARK_RED)
+box(330, 330, 300, 150, "Charlotte AI, then check (Python)", ["Assesses the event, then picks action, target", "and confidence 0-100. ~1,200 in / 230 out.", "Check: target is the catalog's event field,", "the call succeeded, never SSO or root.", "Fails a check → escalate-human."], stripe=DARK_RED)
 arrow(480, 277, 480, 328, "every detection", 488, 307)
 
 box(680, 330, 350, 130, "Falcon case", ["Action, target, how it was decided,", "the target check and the trimmed event.", "Severity from the detection.", "monitor-only / escalate-human stop here."], stripe=RED)

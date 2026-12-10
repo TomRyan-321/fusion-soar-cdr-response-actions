@@ -43,6 +43,12 @@ actions:
             type: string
           Why:
             type: string
+          Assessment:
+            type: string
+          Verdict:
+            type: string
+          Summary:
+            type: string
           Port:
             type: integer
   Route:
@@ -191,8 +197,23 @@ actions:
         Event: ${WorkflowCustomVariable.Event}
 
 
-        Reply with only JSON: {"action":"","target":"","detail":"","port":0,"confidence":<0-100: how sure you are of action
-        and target>,"why":"<=15 words"}'
+        Assess the event first, for the analyst who reviews the case, then pick. Only state facts that are in the event or
+        the detection.
+
+        Reply with only JSON:
+
+        {"summary":"<=40 words: who did what to which resource, from where, and whether it succeeded",
+
+        "verdict":"malicious, suspicious, likely benign or unclear",
+
+        "indicators":["up to 4 short facts from the event behind the verdict"],
+
+        "impact":"<=25 words: what is exposed or at risk now",
+
+        "next_steps":["up to 3 things for the analyst to check"],
+
+        "action":"","target":"","detail":"","port":0,"confidence":<0-100: how sure you are of action and target>,"why":"<=15
+        words"}'
   ParseRecommendation:
     id: 7fb9eb10b23943efaf1e6082b0ac0338
     class: Inline.Python
@@ -206,7 +227,7 @@ actions:
         import json
 
         # The action catalog from build-workflow.py: how each action runs and where its target must come from.
-        CATALOG = json.loads(r'''{"sg-revoke-ingress":{"runs":"auto","kind":"undo","target":"groupId","port":"fromPort"},"remove-public-snapshot":{"runs":"auto","kind":"undo","target":"snapshotId"},"ami-make-private":{"runs":"auto","kind":"undo","target":"imageId"},"rds-snapshot-private":{"runs":"auto","kind":"undo","target":"dBSnapshotIdentifier"},"s3-block-public-access":{"runs":"auto","kind":"undo","target":"bucketName"},"efs-remove-public-access":{"runs":"auto","kind":"undo","target":"fileSystemId"},"sns-reset-topic-policy":{"runs":"approval","kind":"undo","target":"topicArn"},"lambda-disable":{"runs":"approval","kind":"undo","target":"functionName"},"cloudtrail-start-logging":{"runs":"auto","kind":"undo","target":"name","bound":["CLOUDTRAIL","escalate-human"]},"guardduty-enable-detector":{"runs":"auto","kind":"undo","target":"detectorId","bound":["GUARDDUTY","escalate-human"]},"guardduty-delete-ipset":{"runs":"auto","kind":"undo","target":"detectorId","detail":"ipSetId","bound":["GUARDDUTY","escalate-human"]},"iam-detach-user-policy":{"runs":"auto","kind":"undo","target":"userName","detail":"policyArn","bound":["IAM","iam-apply-deny-policy-user"]},"iam-detach-role-policy":{"runs":"auto","kind":"undo","target":"roleName","detail":"policyArn","bound":["IAM","iam-role-apply-deny-policy"]},"iam-detach-group-policy":{"runs":"auto","kind":"undo","target":"groupName","detail":"policyArn","bound":["IAM","escalate-human"]},"iam-delete-user-policy":{"runs":"approval","kind":"undo","target":"userName","detail":"policyName","bound":["IAM","iam-apply-deny-policy-user"]},"iam-delete-role-policy":{"runs":"approval","kind":"undo","target":"roleName","detail":"policyName","bound":["IAM","iam-role-apply-deny-policy"]},"iam-delete-group-policy":{"runs":"approval","kind":"undo","target":"groupName","detail":"policyName","bound":["IAM","escalate-human"]},"iam-delete-login-profile":{"runs":"approval","kind":"undo","target":"userName","bound":["IAM","iam-apply-deny-policy-user"]},"iam-disable-access-key":{"runs":"approval","kind":"contain","target":"userName","detail":"accessKeyId"},"iam-apply-deny-policy-user":{"runs":"approval","kind":"contain","target":"userName"},"iam-role-apply-deny-policy":{"runs":"approval","kind":"contain","target":["roleName","@role"]},"monitor-only":{"runs":"none"},"escalate-human":{"runs":"none","detail":""},"skip":{"runs":"none"}}''')
+        CATALOG = json.loads(r'''{"sg-revoke-ingress":{"runs":"auto","kind":"undo","target":"groupId","port":"fromPort","what":"remove a security group ingress rule open to 0.0.0.0/0 or ::/0"},"remove-public-snapshot":{"runs":"auto","kind":"undo","target":"snapshotId","what":"make an EBS snapshot shared with all accounts private"},"ami-make-private":{"runs":"auto","kind":"undo","target":"imageId","what":"remove public launch permission from an AMI"},"rds-snapshot-private":{"runs":"auto","kind":"undo","target":"dBSnapshotIdentifier","what":"remove public restore permission from an RDS snapshot"},"s3-block-public-access":{"runs":"auto","kind":"undo","target":"bucketName","what":"turn on Block Public Access for one bucket made public by its ACL or policy, or whose block was removed"},"efs-remove-public-access":{"runs":"auto","kind":"undo","target":"fileSystemId","what":"remove public statements from an EFS file system policy"},"sns-reset-topic-policy":{"runs":"approval","kind":"undo","target":"topicArn","what":"replace an SNS topic policy opened to others with the owner-only default"},"lambda-disable":{"runs":"approval","kind":"undo","target":"functionName","what":"set reserved concurrency 0 on a Lambda function made publicly invocable"},"cloudtrail-start-logging":{"runs":"auto","kind":"undo","target":"name","bound":["CLOUDTRAIL","escalate-human"],"what":"start logging again on a CloudTrail trail that was stopped (StopLogging)"},"guardduty-enable-detector":{"runs":"auto","kind":"undo","target":"detectorId","bound":["GUARDDUTY","escalate-human"],"what":"re-enable a GuardDuty detector that was disabled, not deleted"},"guardduty-delete-ipset":{"runs":"auto","kind":"undo","target":"detectorId","detail":"ipSetId","bound":["GUARDDUTY","escalate-human"],"what":"delete a newly created GuardDuty trusted IP set"},"iam-detach-user-policy":{"runs":"auto","kind":"undo","target":"userName","detail":"policyArn","bound":["IAM","iam-apply-deny-policy-user"],"what":"detach a managed policy that was attached to an IAM user"},"iam-detach-role-policy":{"runs":"auto","kind":"undo","target":"roleName","detail":"policyArn","bound":["IAM","iam-role-apply-deny-policy"],"what":"detach a managed policy that was attached to an IAM role"},"iam-detach-group-policy":{"runs":"auto","kind":"undo","target":"groupName","detail":"policyArn","bound":["IAM","escalate-human"],"what":"detach a managed policy that was attached to an IAM group"},"iam-delete-user-policy":{"runs":"approval","kind":"undo","target":"userName","detail":"policyName","bound":["IAM","iam-apply-deny-policy-user"],"what":"delete an inline policy that was put on an IAM user"},"iam-delete-role-policy":{"runs":"approval","kind":"undo","target":"roleName","detail":"policyName","bound":["IAM","iam-role-apply-deny-policy"],"what":"delete an inline policy that was put on an IAM role"},"iam-delete-group-policy":{"runs":"approval","kind":"undo","target":"groupName","detail":"policyName","bound":["IAM","escalate-human"],"what":"delete an inline policy that was put on an IAM group"},"iam-delete-login-profile":{"runs":"approval","kind":"undo","target":"userName","bound":["IAM","iam-apply-deny-policy-user"],"what":"remove a console password that was created or changed for an IAM user"},"iam-disable-access-key":{"runs":"approval","kind":"contain","target":"userName","detail":"accessKeyId","what":"deactivate an IAM user's access key that was created or abused (target: the key's user)"},"iam-apply-deny-policy-user":{"runs":"approval","kind":"contain","target":"userName","what":"attach AWSDenyAll to an IAM user"},"iam-role-apply-deny-policy":{"runs":"approval","kind":"contain","target":["roleName","@role"],"what":"attach AWSDenyAll to an IAM role: a malicious caller's role, or a role whose trust policy was opened to others"},"monitor-only":{"runs":"none","what":"open a case for the record: nothing to undo or contain"},"escalate-human":{"runs":"none","detail":"","what":"open a case for a person: needed, but no action above fits, or the target is unclear (detail: what to look at)"},"skip":{"runs":"none","what":"no case: expected, low-risk activity (Informational or Low severity only)"}}''')
         AUTO_MIN = 90
         # Some Store actions have no account input (generic AWS IAM), or neither account nor region
         # (CloudTrail, GuardDuty): they act in their config's account and region, and an {account_id}
@@ -246,7 +267,22 @@ actions:
             confidence = max(0, min(100, round(confidence * 100 if 0 < confidence < 1 else confidence)))  # 0.9 means 90
         except (TypeError, ValueError):
             confidence = 0
-        why = str(r.get("why") or "").replace("\n", " ")
+
+
+        def clean(value, limit=300):
+            """One line of model text, safe to put between the | separators and into markdown."""
+            text = " ".join(str(value or "").replace("|", "/").replace("#EVENT#", "").replace("`", "'").split())
+            return text if len(text) <= limit else text[:limit] + "…"
+
+
+        def items(value, most):
+            value = value if isinstance(value, list) else [value] if value else []
+            return [clean(v, 160) for v in value if clean(v)][:most]
+
+
+        why = clean(r.get("why"), 160)
+        verdict = clean(r.get("verdict"), 40).lower() or "not given"
+        summary = clean(r.get("summary"))
 
 
         def values(x, key):
@@ -312,7 +348,17 @@ actions:
             port = 0
         check_text = problem or found + note
         auto = "yes" if CATALOG[action]["runs"] == "auto" and confidence >= AUTO_MIN and not problem and not note else "no"
-        fields = [action, target, detail, port, confidence, why, check_text, auto]
+        # The model's own read of the detection, for the analyst. The response's effect comes from the catalog, not the model.
+        lines = ["## Charlotte AI assessment", "", f"**Verdict:** {verdict}. {summary}".strip()]
+        for title, values in (("What it noticed", items(r.get("indicators"), 4)), ("Suggested next steps", items(r.get("next_steps"), 3))):
+            if values:
+                lines += ["", f"**{title}:**"] + [f"- {v}" for v in values]
+        if clean(r.get("impact")):
+            lines += ["", f"**At risk:** {clean(r.get('impact'))}"]
+        lines += ["", f"**What {action} does:** {CATALOG[action]['what']}.",
+                  "", "_Written by the model from the event below; check it against the event before relying on it._"]
+        assessment = "\n".join(lines)
+        fields = [action, target, detail, port, confidence, why, check_text, auto, verdict, summary or why, assessment]
         print("|".join(str(f).replace("|", "") for f in fields), end="")
   SetRecommendation:
     id: 6c6eab39063fa3b72d98c82af60deb8a
@@ -331,6 +377,9 @@ actions:
         Why: ${data['ParseRecommendation.output_stdout'].split('#EVENT#')[0].split('|')[5]}
         Check: ${data['ParseRecommendation.output_stdout'].split('#EVENT#')[0].split('|')[6]}
         AutoRun: ${data['ParseRecommendation.output_stdout'].split('#EVENT#')[0].split('|')[7]}
+        Verdict: ${data['ParseRecommendation.output_stdout'].split('#EVENT#')[0].split('|')[8]}
+        Summary: ${data['ParseRecommendation.output_stdout'].split('#EVENT#')[0].split('|')[9]}
+        Assessment: ${data['ParseRecommendation.output_stdout'].split('#EVENT#')[0].split('|')[10]}
   CreateCase:
     id: 4918bf9d85ecc06388eca16543bdbbdc
     name: Create a new Case
@@ -368,6 +417,9 @@ actions:
         Account ${Trigger.Detection.FCS.CloudAccountId}, region ${WorkflowCustomVariable.Region}.
 
 
+        ${WorkflowCustomVariable.Assessment}
+
+
         ## Event
 
 
@@ -395,6 +447,9 @@ actions:
       msg_type: text
       subject: 'Approve CDR response: ${WorkflowCustomVariable.Action} on ${WorkflowCustomVariable.Target}'
       msg: 'Falcon Cloud Security detected "${Trigger.Detection.Name}" in AWS account ${Trigger.Detection.FCS.CloudAccountId}.
+
+
+        Charlotte AI''s verdict: ${WorkflowCustomVariable.Verdict}. ${WorkflowCustomVariable.Summary}
 
 
         Action: ${WorkflowCustomVariable.Action}

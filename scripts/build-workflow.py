@@ -156,7 +156,14 @@ Detection: ${Trigger.Detection.Name} (${Trigger.Detection.SeverityDisplayName})
 ${Trigger.Detection.Description}
 Event: ${WorkflowCustomVariable.Event}
 
-Reply with only JSON: {"action":"","target":"","detail":"","port":0,"confidence":<0-100: how sure you are of action and target>,"why":"<=15 words"}"""
+Assess the event first, for the analyst who reviews the case, then pick. Only state facts that are in the event or the detection.
+Reply with only JSON:
+{"summary":"<=40 words: who did what to which resource, from where, and whether it succeeded",
+"verdict":"malicious, suspicious, likely benign or unclear",
+"indicators":["up to 4 short facts from the event behind the verdict"],
+"impact":"<=25 words: what is exposed or at risk now",
+"next_steps":["up to 3 things for the analyst to check"],
+"action":"","target":"","detail":"","port":0,"confidence":<0-100: how sure you are of action and target>,"why":"<=15 words"}"""
 MODEL = "GPT Latest"
 AUTO_MIN = 90  # an auto action runs without approval only at this confidence or above
 
@@ -189,16 +196,16 @@ def comment(text, case="${data['CreateCase.id']}"):
             "properties": {"case_id": case, "comment": text}}
 
 
-# The checker gets the catalog and the auto-run threshold.
+# The checker gets the catalog (its descriptions go on the case) and the auto-run threshold.
 checker = script("parse_llm.py").replace("__CATALOG__", json.dumps(
-    {name: {k: v for k, v in spec.items() if k != "what"} for name, spec in CATALOG.items()}, separators=(",", ":"))
+    CATALOG, separators=(",", ":"))
 ).replace("__AUTO_MIN__", str(AUTO_MIN))
 group_conditions = [f"is_{g.lower()}_response" for g in GROUPS]
 actions = {
     "CreateVariable": {"id": "702d15788dbbffdf0b68d8e2f3599aa4", "class": "CreateVariable", "name": "Create variable",
                        "version_constraint": "~1", "next": ["Route"], "properties": {"variable_schema": {"type": "object", "properties": {
                            **{k: {"type": "string"} for k in ("Route", "Action", "Target", "Detail", "Region", "AutoRun", "Check",
-                                                              "Event", "Confidence", "Why")},
+                                                              "Event", "Confidence", "Why", "Assessment", "Verdict", "Summary")},
                            "Port": {"type": "integer"}}}}},
     "Route": python("Route detection", script("route.py"), ["SetRoute"]),
     "SetRoute": update("Set route", {"Route": split("Route", 0), "Region": split("Route", 1), "Check": split("Route", 2),
@@ -210,7 +217,9 @@ actions = {
     "SetRecommendation": update("Set recommendation", {
         "Action": split("ParseRecommendation", 0), "Target": split("ParseRecommendation", 1), "Detail": split("ParseRecommendation", 2),
         "Port": split("ParseRecommendation", 3, "int"), "Confidence": split("ParseRecommendation", 4), "Why": split("ParseRecommendation", 5),
-        "Check": split("ParseRecommendation", 6), "AutoRun": split("ParseRecommendation", 7)}, ["is_case"]),
+        "Check": split("ParseRecommendation", 6), "AutoRun": split("ParseRecommendation", 7),
+        "Verdict": split("ParseRecommendation", 8), "Summary": split("ParseRecommendation", 9),
+        "Assessment": split("ParseRecommendation", 10)}, ["is_case"]),
     "CreateCase": {"id": "4918bf9d85ecc06388eca16543bdbbdc", "name": "Create a new Case", "version_constraint": "~1",
                    "next": ["is_auto", "is_needs_approval"],
                    "properties": {"name": "CDR ${Trigger.Detection.Name}: ${WorkflowCustomVariable.Action} ${WorkflowCustomVariable.Target}",
@@ -224,6 +233,7 @@ actions = {
                                       "**Check:** ${WorkflowCustomVariable.Check}\n\n"
                                       "**Runs:** ${data['WorkflowCustomVariable.AutoRun'] == 'yes' ? 'automatically' : 'after approval by __APPROVER_EMAIL__ (containment actions only)'}\n\n"
                                       "Account ${Trigger.Detection.FCS.CloudAccountId}, region ${WorkflowCustomVariable.Region}.\n\n"
+                                      "${WorkflowCustomVariable.Assessment}\n\n"
                                       "## Event\n\n```json\n${WorkflowCustomVariable.Event}\n```")}},
     "RequestApproval": {"id": "d6731c10b24834e2e0f4bd9d390a29c8", "name": "Request human input - Send email", "version_constraint": "~1",
                         "next": ["is_approved", "is_declined"],
@@ -232,6 +242,7 @@ actions = {
                                        "subject": "Approve CDR response: ${WorkflowCustomVariable.Action} on ${WorkflowCustomVariable.Target}",
                                        "msg": ("Falcon Cloud Security detected \"${Trigger.Detection.Name}\" in AWS account "
                                                "${Trigger.Detection.FCS.CloudAccountId}.\n\n"
+                                               "Charlotte AI's verdict: ${WorkflowCustomVariable.Verdict}. ${WorkflowCustomVariable.Summary}\n\n"
                                                "Action: ${WorkflowCustomVariable.Action}\nTarget: ${WorkflowCustomVariable.Target} "
                                                "${WorkflowCustomVariable.Detail}\nRegion: ${WorkflowCustomVariable.Region}\n"
                                                f"Decided by: Charlotte AI ({MODEL}), confidence ${{WorkflowCustomVariable.Confidence}}/100. "

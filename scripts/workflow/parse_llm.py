@@ -41,7 +41,22 @@ try:
     confidence = max(0, min(100, round(confidence * 100 if 0 < confidence < 1 else confidence)))  # 0.9 means 90
 except (TypeError, ValueError):
     confidence = 0
-why = str(r.get("why") or "").replace("\n", " ")
+
+
+def clean(value, limit=300):
+    """One line of model text, safe to put between the | separators and into markdown."""
+    text = " ".join(str(value or "").replace("|", "/").replace("#EVENT#", "").replace("`", "'").split())
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+def items(value, most):
+    value = value if isinstance(value, list) else [value] if value else []
+    return [clean(v, 160) for v in value if clean(v)][:most]
+
+
+why = clean(r.get("why"), 160)
+verdict = clean(r.get("verdict"), 40).lower() or "not given"
+summary = clean(r.get("summary"))
 
 
 def values(x, key):
@@ -107,5 +122,15 @@ if not CATALOG[action].get("port"):
     port = 0
 check_text = problem or found + note
 auto = "yes" if CATALOG[action]["runs"] == "auto" and confidence >= AUTO_MIN and not problem and not note else "no"
-fields = [action, target, detail, port, confidence, why, check_text, auto]
+# The model's own read of the detection, for the analyst. The response's effect comes from the catalog, not the model.
+lines = ["## Charlotte AI assessment", "", f"**Verdict:** {verdict}. {summary}".strip()]
+for title, values in (("What it noticed", items(r.get("indicators"), 4)), ("Suggested next steps", items(r.get("next_steps"), 3))):
+    if values:
+        lines += ["", f"**{title}:**"] + [f"- {v}" for v in values]
+if clean(r.get("impact")):
+    lines += ["", f"**At risk:** {clean(r.get('impact'))}"]
+lines += ["", f"**What {action} does:** {CATALOG[action]['what']}.",
+          "", "_Written by the model from the event below; check it against the event before relying on it._"]
+assessment = "\n".join(lines)
+fields = [action, target, detail, port, confidence, why, check_text, auto, verdict, summary or why, assessment]
 print("|".join(str(f).replace("|", "") for f in fields), end="")
