@@ -1,17 +1,23 @@
 #!/usr/bin/env python3
 """Import the CDR workflows into a Falcon tenant and enable them.
 
+--variant picks how responses are decided (see scripts/build-workflow.py):
+  agentic (default)  Charlotte AI assesses and picks the response for every detection.
+  deterministic      a routing table in code answers the API calls it knows, with no LLM call;
+                     only the rest go to Charlotte AI, and an LLM pick always needs approval.
+
 By default deploys the split version: the child workflows (workflows/cdr-respond-*.yaml) are
-imported first, and their definition IDs are filled in to the main workflow, which calls them.
---self-contained deploys workflows/self-contained/cdr-triage-and-respond.yaml instead: one
-workflow with every response action inline. Both are named "CDR triage and respond"; deploy
+imported first, and their definition IDs are filled in to the main workflow
+(workflows/cdr-triage-and-respond-<variant>.yaml), which calls them. --self-contained deploys
+workflows/self-contained/cdr-triage-and-respond-<variant>.yaml instead: one workflow with every
+response action inline. Every variant and version is named "CDR triage and respond"; deploy
 only one, or every detection gets two responses.
 
 Looks up the tenant's AWS IAM, EC2, S3, Lambda, EFS, RDS, SNS, CloudTrail and GuardDuty
 Store app configurations, fills in a lookup from account ID to config ID and the approver's
 email, then imports and enables each workflow. A config with Account ID {account_id} covers
 any account without its own config. That doesn't work for the generic AWS IAM actions or for
-CloudTrail and GuardDuty, so it also tells the routing step which accounts (IAM) and
+CloudTrail and GuardDuty, so it also tells the check step which accounts (IAM) and
 account:region pairs (CloudTrail, GuardDuty) have their own config; elsewhere those responses
 fall back to a deny or an escalation. Detections from an account with no matching config fail
 at the response action.
@@ -20,9 +26,10 @@ Needs FALCON_CLIENT_ID, FALCON_CLIENT_SECRET and FALCON_BASE_URL (defaults to
 auto), with the scopes Workflow: Read/Write and API integrations: Read, and
 APPROVER_EMAIL: the Falcon user who approves response actions.
 
-Usage: scripts/deploy.py [--self-contained] [--replace]
-       --replace deletes the deployed copies of either version first
+Usage: scripts/deploy.py [--variant agentic|deterministic] [--self-contained] [--replace]
+       --replace deletes whichever variant and version is deployed first
 """
+import argparse
 import collections
 import glob
 import json
@@ -42,13 +49,19 @@ APPS = {"__IAM_CONFIG_ID__": ("AWS IAM", "fecfb32861a14223ad131dd34210573a"),
         "__CLOUDTRAIL_CONFIG_ID__": ("AWS CloudTrail", "b101a6a0b042414a938aef201c2798c1"),
         "__GUARDDUTY_CONFIG_ID__": ("AWS GuardDuty", "fd069ff8dc6c4ea6a6137243e5bac6f7")}
 # Apps whose actions can't take the account (IAM) or the account and region (CloudTrail,
-# GuardDuty) as input. route.py only uses them where a config of their own exists.
+# GuardDuty) as input. parse_llm.py only uses them where a config of their own exists.
 BOUND_APPS = {"IAM": "__IAM_CONFIG_ID__", "CLOUDTRAIL": "__CLOUDTRAIL_CONFIG_ID__", "GUARDDUTY": "__GUARDDUTY_CONFIG_ID__"}
 
+args = argparse.ArgumentParser()
+args.add_argument("--variant", choices=["agentic", "deterministic"], default="agentic")
+args.add_argument("--self-contained", action="store_true")
+args.add_argument("--replace", action="store_true")
+args = args.parse_args()
+SELF_CONTAINED = args.self_contained
+MAIN = f"cdr-triage-and-respond-{args.variant}.yaml"
 # Children first: the main workflow needs their definition IDs.
-SPLIT = sorted(glob.glob("workflows/cdr-respond-*.yaml")) + ["workflows/cdr-triage-and-respond.yaml"]
-SELF_CONTAINED = "--self-contained" in sys.argv
-paths = ["workflows/self-contained/cdr-triage-and-respond.yaml"] if SELF_CONTAINED else SPLIT
+SPLIT = sorted(glob.glob("workflows/cdr-respond-*.yaml")) + [f"workflows/{MAIN}"]
+paths = [f"workflows/self-contained/{MAIN}"] if SELF_CONTAINED else SPLIT
 DELETE = dict(method="DELETE", route="/workflows/entities/definitions/v1")
 auth = dict(client_id=os.environ["FALCON_CLIENT_ID"], client_secret=os.environ["FALCON_CLIENT_SECRET"],
             base_url=os.environ.get("FALCON_BASE_URL", "auto"))
@@ -97,9 +110,9 @@ def name_of(text):
     return next(line.split(":", 1)[1].strip() for line in text.splitlines() if line.startswith("name:"))
 
 
-if "--replace" in sys.argv:
+if args.replace:
     deployed = {d["name"]: d["id"] for d in workflows.search_definitions(limit=500)["body"].get("resources") or []}
-    for path in reversed(SPLIT):  # the main workflow first, so nothing calls a deleted child
+    for path in reversed(SPLIT):  # the main workflow first (same name in every variant), so nothing calls a deleted child
         name = name_of(open(path).read())
         if name in deployed:
             r = workflows.override(**DELETE, parameters={"ids": deployed[name]})

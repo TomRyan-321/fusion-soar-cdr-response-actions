@@ -2,7 +2,7 @@
 """Draw a Fusion workflow YAML as the console shows it, in one image (the canvas is hard to screenshot whole).
 
 Run: python3 docs/make-workflow-diagram.py [workflow.yaml ...]
-Default: the split version's five workflows. Writes docs/workflow/<name>.svg, and .png if rsvg-convert is installed.
+Default: the split version's workflows, both variants. Writes docs/workflow/<name>.svg, and .png if rsvg-convert is installed.
 """
 import os
 import shutil
@@ -13,7 +13,7 @@ from html import escape
 import yaml
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DEFAULT = ["cdr-triage-and-respond", "cdr-respond-iam", "cdr-respond-ec2", "cdr-respond-data", "cdr-respond-controls"]
+DEFAULT = ["cdr-triage-and-respond-agentic", "cdr-triage-and-respond-deterministic", "cdr-respond-iam", "cdr-respond-ec2", "cdr-respond-data", "cdr-respond-controls"]
 BG, CARD, EDGE, LINE, TEXT, MUTED = "#141418", "#232328", "#3A3A42", "#6E6E78", "#F2F2F5", "#9A9AA5"
 PURPLE, PINK, GREEN, RED, BLUE = "#9B4DE0", "#F0457A", "#C8F0C0", "#EC0000", "#7FA8F5"
 NODE_W, NODE_H, ROW, COL, PAD = 230, 44, 96, 270, 50
