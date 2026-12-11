@@ -2,7 +2,7 @@ import json
 
 # The action catalog from build-workflow.py: how each action runs and where its target must come from.
 CATALOG = json.loads(r'''__CATALOG__''')
-AUTO_MIN = __AUTO_MIN__
+AUTO_MIN = __AUTO_MIN__  # above 100 in the deterministic variant: an LLM pick never runs without approval
 # Some Store actions have no account input (generic AWS IAM), or neither account nor region
 # (CloudTrail, GuardDuty): they act in their config's account and region, and an {account_id}
 # config doesn't work for them. deploy.py fills in which accounts (IAM) or account:region pairs
@@ -124,13 +124,14 @@ check_text = problem or found + note
 auto = "yes" if CATALOG[action]["runs"] == "auto" and confidence >= AUTO_MIN and not problem and not note else "no"
 # The model's own read of the detection, for the analyst. The response's effect comes from the catalog, not the model.
 lines = ["## Charlotte AI assessment", "", f"**Verdict:** {verdict}. {summary}".strip()]
-for title, values in (("What it noticed", items(r.get("indicators"), 4)), ("Suggested next steps", items(r.get("next_steps"), 3))):
-    if values:
-        lines += ["", f"**{title}:**"] + [f"- {v}" for v in values]
+for title, points in (("What it noticed", items(r.get("indicators"), 4)), ("Suggested next steps", items(r.get("next_steps"), 3))):
+    if points:
+        lines += ["", f"**{title}:**"] + [f"- {p}" for p in points]
 if clean(r.get("impact")):
     lines += ["", f"**At risk:** {clean(r.get('impact'))}"]
 lines += ["", f"**What {action} does:** {CATALOG[action]['what']}.",
           "", "_Written by the model from the event below; check it against the event before relying on it._"]
 assessment = "\n".join(lines)
-fields = [action, target, detail, port, confidence, why, check_text, auto, verdict, summary or why, assessment]
+headline = f"Charlotte AI's verdict: {verdict}. {summary or why}".strip()
+fields = [action, target, detail, port, confidence, why, check_text, auto, headline, assessment]
 print("|".join(str(f).replace("|", "") for f in fields), end="")

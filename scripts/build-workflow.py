@@ -1,14 +1,25 @@
 #!/usr/bin/env python3
-"""Generate workflows/*.yaml from scripts/workflow/*.py and the action table below.
+"""Generate workflows/*.yaml from scripts/workflow/*.py and the tables below.
 
-Edit this file (the action table, the catalog the LLM picks from, and the prompt) or the two Python
-step scripts, run it, then deploy. The main workflow has Charlotte AI pick a response, checks it
-against the CloudTrail event and opens the case; it hands the chosen action to one of four on-demand child
-workflows (IAM, EC2, data stores, logging and detection), which run it and comment on the case. Every response action
-gets one condition, one AWS step and one case comment in its child workflow.
+Edit this file (the action table, the catalog the LLM picks from, and the prompt) or the Python
+step scripts, run it, then deploy. It writes two variants of the detection-triggered workflow,
+"CDR triage and respond"; deploy one of them:
 
-It also writes workflows/self-contained/cdr-triage-and-respond.yaml: the same workflow with every
-response action inline, for tenants that want one workflow. Deploy one version or the other.
+  agentic        Charlotte AI assesses every detection and picks its response from the catalog.
+                 Exact undos run automatically at confidence AUTO_MIN or above. One LLM call per
+                 detection; new detection types need no change.
+  deterministic  A routing table in code (workflow/route_table.py) gives API calls with one
+                 obvious response a fixed answer, with no LLM call. Only the rest go to Charlotte
+                 AI, and an LLM pick never runs without approval. Fewer tokens; a new detection
+                 type gets a fixed response only once someone adds it to the table.
+
+Both share the catalog, the check (workflow/parse_llm.py), the case, the approval email and the
+four on-demand child workflows (IAM, EC2, data stores, logging and detection) that run the chosen
+action and comment on the case. Every response action gets one condition, one AWS step and one
+case comment in its child workflow.
+
+It also writes workflows/self-contained/cdr-triage-and-respond-<variant>.yaml: the same workflow
+with every response action inline, for tenants that want one workflow.
 
 Usage: scripts/build-workflow.py
 """
@@ -103,7 +114,7 @@ CATALOG = {
     "rds-snapshot-private": dict(runs="auto", kind=UNDO, target="dBSnapshotIdentifier",
         what="remove public restore permission from an RDS snapshot"),
     "s3-block-public-access": dict(runs="auto", kind=UNDO, target="bucketName",
-        what="turn on Block Public Access for one bucket made public by its ACL or policy, or whose block was removed"),
+        what="turn on Block Public Access for one bucket opened by its ACL (AllUsers or AuthenticatedUsers) or policy, or whose block was removed"),
     "efs-remove-public-access": dict(runs="auto", kind=UNDO, target="fileSystemId", what="remove public statements from an EFS file system policy"),
     "sns-reset-topic-policy": dict(runs="approval", kind=UNDO, target="topicArn",
         what="replace an SNS topic policy opened to others with the owner-only default"),
@@ -157,6 +168,7 @@ ${Trigger.Detection.Description}
 Event: ${WorkflowCustomVariable.Event}
 
 Assess the event first, for the analyst who reviews the case, then pick. Only state facts that are in the event or the detection.
+The verdict doesn't change the pick: an exposure or weakened control the rules above can undo gets that undo even if the caller looks benign.
 Reply with only JSON:
 {"summary":"<=40 words: who did what to which resource, from where, and whether it succeeded",
 "verdict":"malicious, suspicious, likely benign or unclear",
@@ -165,7 +177,7 @@ Reply with only JSON:
 "next_steps":["up to 3 things for the analyst to check"],
 "action":"","target":"","detail":"","port":0,"confidence":<0-100: how sure you are of action and target>,"why":"<=15 words"}"""
 MODEL = "GPT Latest"
-AUTO_MIN = 90  # an auto action runs without approval only at this confidence or above
+AUTO_MIN = 90  # agentic: an auto action the LLM picked runs without approval only at this confidence or above
 
 SEVERITY = ("${{'Critical': '90', 'High': '70', 'Medium': '50', 'Low': '30', 'Informational': '10'}"
             "[data['Trigger.Detection.SeverityDisplayName']]}")
@@ -196,73 +208,105 @@ def comment(text, case="${data['CreateCase.id']}"):
             "properties": {"case_id": case, "comment": text}}
 
 
-# The checker gets the catalog (its descriptions go on the case) and the auto-run threshold.
-checker = script("parse_llm.py").replace("__CATALOG__", json.dumps(
-    CATALOG, separators=(",", ":"))
-).replace("__AUTO_MIN__", str(AUTO_MIN))
+# What differs between the variants. AUTO_MIN above 100 means an LLM pick never runs on its own.
+VARIANTS = {
+    "agentic": dict(table=False, auto_min=AUTO_MIN, description=(
+        "On an AWS Falcon Cloud Security (CDR) cloud IOA detection, Charlotte AI assesses the event and picks a response "
+        "from the action catalog with a confidence score; a Python check confirms its target is the right field of the "
+        "CloudTrail event. Open a case with the assessment. Exact undos of exposure and policy changes run automatically "
+        "at high confidence; other actions run after email approval. Results are commented on the case.")),
+    "deterministic": dict(table=True, auto_min=101, description=(
+        "On an AWS Falcon Cloud Security (CDR) cloud IOA detection, pick a response: a fixed response, with no LLM call, "
+        "for API calls with one obvious fix (target read straight from the CloudTrail event); otherwise Charlotte AI picks "
+        "from the action catalog and a Python check confirms its target. Open a case. Fixed exact undos of exposure and "
+        "policy changes run automatically; everything else runs after email approval. Results are commented on the case.")),
+}
+TRIGGER = {"next": ["is_aws_cloud_ioa"], "event": "Investigatable", "name": "Detection > FCS Detection", "type": "Signal",
+           "version_constraint": "~1"}
+CATALOG_JSON = json.dumps(CATALOG, separators=(",", ":"))
 group_conditions = [f"is_{g.lower()}_response" for g in GROUPS]
-actions = {
-    "CreateVariable": {"id": "702d15788dbbffdf0b68d8e2f3599aa4", "class": "CreateVariable", "name": "Create variable",
-                       "version_constraint": "~1", "next": ["Route"], "properties": {"variable_schema": {"type": "object", "properties": {
-                           **{k: {"type": "string"} for k in ("Route", "Action", "Target", "Detail", "Region", "AutoRun", "Check",
-                                                              "Event", "Confidence", "Why", "Assessment", "Verdict", "Summary")},
-                           "Port": {"type": "integer"}}}}},
-    "Route": python("Route detection", script("route.py"), ["SetRoute"]),
-    "SetRoute": update("Set route", {"Route": split("Route", 0), "Region": split("Route", 1), "Check": split("Route", 2),
-                                     "Event": "${data['Route.output_stdout'].split('#EVENT#')[1]}"}, ["is_llm"]),
-    "RecommendAction": {"id": "bdfecafafdb44919a458fcf51d6b93a7_98dec86072334d24b37dd798098cfd63", "name": "Charlotte AI - LLM Completion",
-                        "version_constraint": "~0", "next": ["ParseRecommendation"],
-                        "properties": {"model_name": MODEL, "temperature": 0, "user_prompt": PROMPT}},
-    "ParseRecommendation": python("Parse and check recommendation", checker, ["SetRecommendation"]),
-    "SetRecommendation": update("Set recommendation", {
-        "Action": split("ParseRecommendation", 0), "Target": split("ParseRecommendation", 1), "Detail": split("ParseRecommendation", 2),
-        "Port": split("ParseRecommendation", 3, "int"), "Confidence": split("ParseRecommendation", 4), "Why": split("ParseRecommendation", 5),
-        "Check": split("ParseRecommendation", 6), "AutoRun": split("ParseRecommendation", 7),
-        "Verdict": split("ParseRecommendation", 8), "Summary": split("ParseRecommendation", 9),
-        "Assessment": split("ParseRecommendation", 10)}, ["is_case"]),
-    "CreateCase": {"id": "4918bf9d85ecc06388eca16543bdbbdc", "name": "Create a new Case", "version_constraint": "~1",
-                   "next": ["is_auto", "is_needs_approval"],
-                   "properties": {"name": "CDR ${Trigger.Detection.Name}: ${WorkflowCustomVariable.Action} ${WorkflowCustomVariable.Target}",
-                                  "severity": SEVERITY, "status": "new", "detections": ["${Trigger.Detection.DetectionID}"], "tags": ["cdr-soar"],
-                                  "description": (
-                                      "## Response\n\n"
-                                      "**Action:** ${WorkflowCustomVariable.Action}\n\n"
-                                      "**Target:** ${WorkflowCustomVariable.Target} ${WorkflowCustomVariable.Detail}\n\n"
-                                      f"**Decided by:** Charlotte AI ({MODEL}), confidence ${{WorkflowCustomVariable.Confidence}}/100. "
-                                      "${WorkflowCustomVariable.Why}\n\n"
-                                      "**Check:** ${WorkflowCustomVariable.Check}\n\n"
-                                      "**Runs:** ${data['WorkflowCustomVariable.AutoRun'] == 'yes' ? 'automatically' : 'after approval by __APPROVER_EMAIL__ (containment actions only)'}\n\n"
-                                      "Account ${Trigger.Detection.FCS.CloudAccountId}, region ${WorkflowCustomVariable.Region}.\n\n"
-                                      "${WorkflowCustomVariable.Assessment}\n\n"
-                                      "## Event\n\n```json\n${WorkflowCustomVariable.Event}\n```")}},
-    "RequestApproval": {"id": "d6731c10b24834e2e0f4bd9d390a29c8", "name": "Request human input - Send email", "version_constraint": "~1",
-                        "next": ["is_approved", "is_declined"],
-                        "properties": {"to": ["__APPROVER_EMAIL__"], "responders": ["__APPROVER_EMAIL__"], "user_input_timeout": "24h",
-                                       "allowed_responses": ["Approve", "Decline"], "msg_type": "text",
-                                       "subject": "Approve CDR response: ${WorkflowCustomVariable.Action} on ${WorkflowCustomVariable.Target}",
-                                       "msg": ("Falcon Cloud Security detected \"${Trigger.Detection.Name}\" in AWS account "
-                                               "${Trigger.Detection.FCS.CloudAccountId}.\n\n"
-                                               "Charlotte AI's verdict: ${WorkflowCustomVariable.Verdict}. ${WorkflowCustomVariable.Summary}\n\n"
-                                               "Action: ${WorkflowCustomVariable.Action}\nTarget: ${WorkflowCustomVariable.Target} "
-                                               "${WorkflowCustomVariable.Detail}\nRegion: ${WorkflowCustomVariable.Region}\n"
-                                               f"Decided by: Charlotte AI ({MODEL}), confidence ${{WorkflowCustomVariable.Confidence}}/100. "
-                                               "${WorkflowCustomVariable.Why}\nCheck: ${WorkflowCustomVariable.Check}\n\n"
-                                               "Approve to run it now. Details are on case ${data['CreateCase.id']}.")}},
-    "CommentNotApproved": comment("Recommended ${WorkflowCustomVariable.Action} was not run: declined by "
-                                  "${data['RequestApproval.result.responder']}. ${data['RequestApproval.result.note']}"),
-}
-conditions = {
-    "is_aws_cloud_ioa": {"next": ["CreateVariable"], "expression": "Trigger.Detection.FCS.DetectType:'cloud-ioa'+Trigger.Detection.FCS.ServiceProvider:'aws'",
-                         "display": ["AWS cloud IOA detection"]},
-    "is_llm": {"next": ["RecommendAction"], "expression": "WorkflowCustomVariable.Route:'llm'", "display": ["Not made by the response role"]},
-    "is_case": {"next": ["CreateCase"], "expression": "WorkflowCustomVariable.Action:!'skip'", "display": ["Worth a case"]},
-    "is_auto": {"next": group_conditions, "expression": "WorkflowCustomVariable.AutoRun:'yes'", "display": ["Safe to run automatically"]},
-    "is_needs_approval": {"next": ["RequestApproval"],
-                          "expression": "WorkflowCustomVariable.AutoRun:'no'+WorkflowCustomVariable.Action:!'monitor-only'+WorkflowCustomVariable.Action:!'escalate-human'",
-                          "display": ["Containment action that needs approval"]},
-    "is_approved": {"next": group_conditions, "expression": "RequestApproval.result.user_response:'Approve'", "display": ["Approved"]},
-    "is_declined": {"next": ["CommentNotApproved"], "expression": "RequestApproval.result.user_response:'Decline'", "display": ["Declined"]},
-}
+
+
+def main_workflow(variant):
+    """The detection-triggered workflow's own steps: route, LLM, check, case and approval."""
+    spec = VARIANTS[variant]
+    # The checker and the routing table get the catalog; the checker gets the auto-run threshold.
+    checker = script("parse_llm.py").replace("__CATALOG__", CATALOG_JSON).replace("__AUTO_MIN__", str(spec["auto_min"]))
+    router = script("route.py").replace("# __TABLE__\n", script("route_table.py").replace("__CATALOG__", CATALOG_JSON)
+                                        if spec["table"] else "")
+    fixed = {"DecidedBy": "a fixed rule for this API call, no LLM call", "Confidence": "n/a",
+             "Summary": "A fixed rule for this API call picked the response; no LLM call.",
+             "Assessment": "_A fixed rule for this API call picked the response, so there is no Charlotte AI assessment._"}
+    actions = {
+        "CreateVariable": {"id": "702d15788dbbffdf0b68d8e2f3599aa4", "class": "CreateVariable", "name": "Create variable",
+                           "version_constraint": "~1", "next": ["Route"], "properties": {"variable_schema": {"type": "object", "properties": {
+                               **{k: {"type": "string"} for k in ("Route", "Action", "Target", "Detail", "Region", "AutoRun", "Check",
+                                                                  "Event", "Confidence", "Why", "DecidedBy", "Summary", "Assessment")},
+                               "Port": {"type": "integer"}}}}},
+        "Route": python("Route detection", router, ["SetRoute"]),
+        "SetRoute": update("Set route", {
+            "Route": split("Route", 0), "Action": split("Route", 1), "Target": split("Route", 2), "Detail": split("Route", 3),
+            "Port": split("Route", 4, "int"), "Region": split("Route", 5), "AutoRun": split("Route", 6), "Check": split("Route", 7),
+            "Event": "${data['Route.output_stdout'].split('#EVENT#')[1]}", **(fixed if spec["table"] else {})},
+            ["is_table", "is_llm"] if spec["table"] else ["is_llm"]),
+        "RecommendAction": {"id": "bdfecafafdb44919a458fcf51d6b93a7_98dec86072334d24b37dd798098cfd63", "name": "Charlotte AI - LLM Completion",
+                            "version_constraint": "~0", "next": ["ParseRecommendation"],
+                            "properties": {"model_name": MODEL, "temperature": 0, "user_prompt": PROMPT}},
+        "ParseRecommendation": python("Parse and check recommendation", checker, ["SetRecommendation"]),
+        "SetRecommendation": update("Set recommendation", {
+            "Action": split("ParseRecommendation", 0), "Target": split("ParseRecommendation", 1), "Detail": split("ParseRecommendation", 2),
+            "Port": split("ParseRecommendation", 3, "int"), "Confidence": split("ParseRecommendation", 4), "Why": split("ParseRecommendation", 5),
+            "Check": split("ParseRecommendation", 6), "AutoRun": split("ParseRecommendation", 7),
+            "Summary": split("ParseRecommendation", 8), "Assessment": split("ParseRecommendation", 9),
+            "DecidedBy": f"Charlotte AI ({MODEL}), confidence {split('ParseRecommendation', 4)}/100. {split('ParseRecommendation', 5)}"},
+            ["is_case"]),
+        "CreateCase": {"id": "4918bf9d85ecc06388eca16543bdbbdc", "name": "Create a new Case", "version_constraint": "~1",
+                       "next": ["is_auto", "is_needs_approval"],
+                       "properties": {"name": "CDR ${Trigger.Detection.Name}: ${WorkflowCustomVariable.Action} ${WorkflowCustomVariable.Target}",
+                                      "severity": SEVERITY, "status": "new", "detections": ["${Trigger.Detection.DetectionID}"], "tags": ["cdr-soar"],
+                                      "description": (
+                                          "## Response\n\n"
+                                          "**Action:** ${WorkflowCustomVariable.Action}\n\n"
+                                          "**Target:** ${WorkflowCustomVariable.Target} ${WorkflowCustomVariable.Detail}\n\n"
+                                          "**Decided by:** ${WorkflowCustomVariable.DecidedBy}\n\n"
+                                          "**Check:** ${WorkflowCustomVariable.Check}\n\n"
+                                          "**Runs:** ${data['WorkflowCustomVariable.AutoRun'] == 'yes' ? 'automatically' : 'after approval by __APPROVER_EMAIL__ (containment actions only)'}\n\n"
+                                          "Account ${Trigger.Detection.FCS.CloudAccountId}, region ${WorkflowCustomVariable.Region}.\n\n"
+                                          "${WorkflowCustomVariable.Assessment}\n\n"
+                                          "## Event\n\n```json\n${WorkflowCustomVariable.Event}\n```")}},
+        "RequestApproval": {"id": "d6731c10b24834e2e0f4bd9d390a29c8", "name": "Request human input - Send email", "version_constraint": "~1",
+                            "next": ["is_approved", "is_declined"],
+                            "properties": {"to": ["__APPROVER_EMAIL__"], "responders": ["__APPROVER_EMAIL__"], "user_input_timeout": "24h",
+                                           "allowed_responses": ["Approve", "Decline"], "msg_type": "text",
+                                           "subject": "Approve CDR response: ${WorkflowCustomVariable.Action} on ${WorkflowCustomVariable.Target}",
+                                           "msg": ("Falcon Cloud Security detected \"${Trigger.Detection.Name}\" in AWS account "
+                                                   "${Trigger.Detection.FCS.CloudAccountId}.\n\n"
+                                                   "${WorkflowCustomVariable.Summary}\n\n"
+                                                   "Action: ${WorkflowCustomVariable.Action}\nTarget: ${WorkflowCustomVariable.Target} "
+                                                   "${WorkflowCustomVariable.Detail}\nRegion: ${WorkflowCustomVariable.Region}\n"
+                                                   "Decided by: ${WorkflowCustomVariable.DecidedBy}\nCheck: ${WorkflowCustomVariable.Check}\n\n"
+                                                   "Approve to run it now. Details are on case ${data['CreateCase.id']}.")}},
+        "CommentNotApproved": comment("Recommended ${WorkflowCustomVariable.Action} was not run: declined by "
+                                      "${data['RequestApproval.result.responder']}. ${data['RequestApproval.result.note']}"),
+    }
+    conditions = {
+        "is_aws_cloud_ioa": {"next": ["CreateVariable"], "expression": "Trigger.Detection.FCS.DetectType:'cloud-ioa'+Trigger.Detection.FCS.ServiceProvider:'aws'",
+                             "display": ["AWS cloud IOA detection"]},
+        **({"is_table": {"next": ["CreateCase"], "expression": "WorkflowCustomVariable.Route:'table'", "display": ["Fixed response for this API call"]}}
+           if spec["table"] else {}),
+        "is_llm": {"next": ["RecommendAction"], "expression": "WorkflowCustomVariable.Route:'llm'",
+                   "display": ["Needs a judgment call" if spec["table"] else "Not made by the response role"]},
+        "is_case": {"next": ["CreateCase"], "expression": "WorkflowCustomVariable.Action:!'skip'", "display": ["Worth a case"]},
+        "is_auto": {"next": group_conditions, "expression": "WorkflowCustomVariable.AutoRun:'yes'", "display": ["Safe to run automatically"]},
+        "is_needs_approval": {"next": ["RequestApproval"],
+                              "expression": "WorkflowCustomVariable.AutoRun:'no'+WorkflowCustomVariable.Action:!'monitor-only'+WorkflowCustomVariable.Action:!'escalate-human'",
+                              "display": ["Containment action that needs approval"]},
+        "is_approved": {"next": group_conditions, "expression": "RequestApproval.result.user_response:'Approve'", "display": ["Approved"]},
+        "is_declined": {"next": ["CommentNotApproved"], "expression": "RequestApproval.result.user_response:'Decline'", "display": ["Declined"]},
+    }
+    return actions, conditions
+
+
 def nest(props):
     """Fusion wants params.query.UserName as nested objects, not a dotted key."""
     out = {}
@@ -308,23 +352,8 @@ def response_nodes(members, field):
     return nodes, conds
 
 
-DESCRIPTION = ("On an AWS Falcon Cloud Security (CDR) cloud IOA detection, Charlotte AI picks a response from the action "
-               "catalog with a confidence score; a Python check confirms its target is the right field of the CloudTrail event. "
-               "Open a case. Exact undos of exposure and policy changes run automatically at high confidence; other "
-               "actions run after email approval. Results are commented on the case.")
-TRIGGER = {"next": ["is_aws_cloud_ioa"], "event": "Investigatable", "name": "Detection > FCS Detection", "type": "Signal",
-           "version_constraint": "~1"}
-
-# Self-contained: every response action inline in the one workflow.
-nodes, conds = response_nodes(ACTIONS, "WorkflowCustomVariable.Action")
-self_contained = {"name": "CDR triage and respond", "description": DESCRIPTION, "trigger": TRIGGER,
-                  "actions": {**actions, **inline(nodes)},
-                  "conditions": {**conditions, **conds,
-                                 "is_auto": {**conditions["is_auto"], "next": list(conds)},
-                                 "is_approved": {**conditions["is_approved"], "next": list(conds)}}}
-
-# Split (default): the main workflow calls one child workflow per group.
-children = {}
+# Child workflows, shared by both variants: one per group.
+children, calls = {}, {}
 for group, (child_name, node, file, covers) in GROUPS.items():
     members = [a for a, spec in ACTIONS.items() if GROUP_OF[spec[2]] == group]
     child_actions, child_conditions = response_nodes(members, "action")
@@ -338,13 +367,27 @@ for group, (child_name, node, file, covers) in GROUPS.items():
         "actions": child_actions,
         "conditions": child_conditions,
     }
-    # Main workflow: hand the action to this child. Deploy fills in the child's definition ID.
-    actions[node] = {"id": f"__WORKFLOW_{file}__", "name": child_name, "properties": dict(INLINE)}
     values = ", ".join(f"'{a}'" for a in members)
-    conditions[f"is_{group.lower()}_response"] = {"next": [node], "expression": f"WorkflowCustomVariable.Action:[{values}]",
-                                                  "display": [f"{child_name.removeprefix('CDR respond - ')} action"]}
+    # Main workflow: hand the action to this child. Deploy fills in the child's definition ID.
+    calls[node] = ({"id": f"__WORKFLOW_{file}__", "name": child_name, "properties": dict(INLINE)},
+                   {f"is_{group.lower()}_response": {"next": [node], "expression": f"WorkflowCustomVariable.Action:[{values}]",
+                                                     "display": [f"{child_name.removeprefix('CDR respond - ')} action"]}})
 
-workflow = {"name": "CDR triage and respond", "description": DESCRIPTION, "trigger": TRIGGER, "actions": actions, "conditions": conditions}
+outputs = dict(children)
+inline_nodes, inline_conds = response_nodes(ACTIONS, "WorkflowCustomVariable.Action")
+for variant, spec in VARIANTS.items():
+    actions, conditions = main_workflow(variant)
+    base = {"name": "CDR triage and respond", "description": spec["description"], "trigger": TRIGGER}
+    # Split (default): the main workflow calls one child workflow per group.
+    split_actions = {**actions, **{node: action for node, (action, _) in calls.items()}}
+    split_conditions = {**conditions, **{k: v for _, cond in calls.values() for k, v in cond.items()}}
+    outputs[f"cdr-triage-and-respond-{variant}"] = {**base, "actions": split_actions, "conditions": split_conditions}
+    # Self-contained: every response action inline in the one workflow.
+    outputs[f"self-contained/cdr-triage-and-respond-{variant}"] = {
+        **base, "actions": {**actions, **inline(inline_nodes)},
+        "conditions": {**conditions, **inline_conds,
+                       "is_auto": {**conditions["is_auto"], "next": list(inline_conds)},
+                       "is_approved": {**conditions["is_approved"], "next": list(inline_conds)}}}
 
 
 class Literal(str):
@@ -352,12 +395,11 @@ class Literal(str):
 
 
 yaml.add_representer(Literal, lambda d, s: d.represent_scalar("tag:yaml.org,2002:str", s, style="|"))
-for node in actions.values():
-    if "script" in node["properties"]:
-        node["properties"]["script"] = Literal(node["properties"]["script"])
 os.makedirs(os.path.join(OUT, "self-contained"), exist_ok=True)
-for file, definition in {"cdr-triage-and-respond": workflow, **children,
-                         "self-contained/cdr-triage-and-respond": self_contained}.items():
+for file, definition in outputs.items():
+    for node in definition["actions"].values():
+        if "script" in node["properties"]:
+            node["properties"]["script"] = Literal(node["properties"]["script"])
     path = os.path.join(OUT, f"{file}.yaml")
     with open(path, "w") as f:
         f.write("# Generated by scripts/build-workflow.py. Edit that, not this file.\n")

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Replay CDR detections through the workflow's decision steps, without acting.
 
-Copies the routing and LLM steps of workflows/cdr-triage-and-respond.yaml into a
+Copies the routing and LLM steps of workflows/cdr-triage-and-respond-<variant>.yaml into a
 temporary on-demand workflow and runs it on the latest real detection for each
 rule from the last day, plus any sample events you pass in. Prints what the
 workflow would do and scores it, then deletes the temporary workflow. Use it to
@@ -18,8 +18,8 @@ and GuardDuty configs in us-east-1; other accounts use the tenant's real configs
 
 Needs the same environment as deploy.py plus the Alerts: Read scope, and PyYAML.
 
-Usage: scripts/replay-detections.py [--no-detections] [--days N] [--models "Claude Latest,GPT Latest"]
-                                    [--repeat N] [--assessments] [samples.json]
+Usage: scripts/replay-detections.py [--variant agentic|deterministic] [--no-detections] [--days N]
+                                    [--models "Claude Latest,GPT Latest"] [--repeat N] [--assessments] [samples.json]
 """
 import argparse
 import collections
@@ -37,7 +37,7 @@ TRIGGER_FIELDS = {"${Trigger.Detection.Name}": "name", "${Trigger.Detection.Seve
                   "${Trigger.Detection.Description}": "description",
                   "${Trigger.Detection.FCS.CloudAccountId}": "account", "${Trigger.Detection.FCS.RawEvent}": "raw_event"}
 DELETE = dict(method="DELETE", route="/workflows/entities/definitions/v1")
-REPORT = ("print('|'.join(['${WorkflowCustomVariable.Action}', '${WorkflowCustomVariable.Target}', "
+REPORT = ("print('|'.join(['${WorkflowCustomVariable.Route}', '${WorkflowCustomVariable.Action}', '${WorkflowCustomVariable.Target}', "
           "'${WorkflowCustomVariable.Detail}', '${WorkflowCustomVariable.Port}', '${WorkflowCustomVariable.AutoRun}', "
           "'${WorkflowCustomVariable.Confidence}', '${WorkflowCustomVariable.Check}']) + '#ASSESSMENT#' + "
           "r'''${WorkflowCustomVariable.Assessment}''', end='')")
@@ -47,6 +47,7 @@ SAMPLE_ACCOUNT = "123456789012"
 
 args = argparse.ArgumentParser()
 args.add_argument("samples", nargs="*")
+args.add_argument("--variant", choices=["agentic", "deterministic"], default="agentic")
 args.add_argument("--no-detections", action="store_true")
 args.add_argument("--days", type=float, default=1)
 args.add_argument("--models", help="comma-separated Charlotte model names; default: the workflow's")
@@ -67,7 +68,7 @@ for c in plugins.get_plugin_configs(limit=500)["body"].get("resources") or []:
     if app and account != "{account_id}":
         bound[app].append(account if app == "IAM" or region is None else f"{account}:{region}")
 
-source = yaml.safe_load(open("workflows/cdr-triage-and-respond.yaml"))
+source = yaml.safe_load(open(f"workflows/cdr-triage-and-respond-{args.variant}.yaml"))
 default_model = source["actions"]["RecommendAction"]["properties"]["model_name"]
 models = [m.strip() for m in args.models.split(",")] if args.models else [default_model]
 steps = json.dumps({name: source["actions"][name] for name in STEPS}).replace(
@@ -79,6 +80,8 @@ steps["SetRecommendation"]["next"] = ["Report"]
 steps["Report"] = {"id": "7fb9eb10b23943efaf1e6082b0ac0338", "class": "Inline.Python", "name": "Report", "version_constraint": "~1",
                    "properties": {"runtime": "py0313general", "script": REPORT}}
 conditions = {"is_llm": source["conditions"]["is_llm"]}
+if "is_table" in source["conditions"]:  # deterministic: a fixed response skips the LLM
+    conditions["is_table"] = {**source["conditions"]["is_table"], "next": ["Report"]}
 
 
 def replay_workflow(model):
@@ -150,23 +153,24 @@ try:
     for model, runs in ran.items():
         print(f"\n=== {model} ===")
         tally, bands, tokens, answers = collections.Counter(), collections.defaultdict(lambda: [0, 0]), [], collections.defaultdict(set)
-        versions = collections.Counter()
+        versions, routes = collections.Counter(), collections.Counter()
         for case, _, execution_id in runs:
             run = found.get(execution_id, {})
             acts = {a["node_id"]: a for a in run.get("activities") or []}
             report, _, assessment = ((acts.get("Report") or {}).get("result") or {}).get("output_stdout", "").partition("#ASSESSMENT#")
             if report:
-                action, target, detail, port, auto, confidence, check = (report.split("|") + [""] * 7)[:7]
-            elif run.get("status") == "Completed":
-                action, target, detail, port, auto, confidence, check = "skip", "-", "", "0", "no", "", "made by the response role"
+                route, action, target, detail, port, auto, confidence, check = (report.split("|") + [""] * 8)[:8]
+            elif run.get("status") == "Completed":  # the route step skipped it: no case
+                route, action, target, detail, port, auto, confidence, check = "skip", "skip", "-", "", "0", "no", "", "skipped by the route step"
             else:
-                action, target, detail, port, auto, confidence, check = run.get("status") or "missing", "", "", "", "", "", ""
+                route, action, target, detail, port, auto, confidence, check = "", run.get("status") or "missing", "", "", "", "", "", ""
+            routes[route] += 1
             if action == "skip":
                 target = "-"
             answers[case["name"]].add(f"{action} {target}" + (f" {detail}" if action != "escalate-human" else ""))
             ok = score(case, action, target, detail, port)
             tally["right" if ok else "wrong" if ok is False else "unscored"] += 1
-            if ok is not None and confidence:
+            if ok is not None and confidence.isdigit():
                 band = bands["90+" if int(confidence) >= 90 else "70-89" if int(confidence) >= 70 else "<70"]
                 band[0] += ok
                 band[1] += 1
@@ -191,6 +195,8 @@ try:
                 if activity["status"] == "Failed":
                     print(f"        FAILED {step}: {activity.get('error_message')}")
         print(f"\n{model}" + (f" ({', '.join(versions)})" if versions else "") + f": {tally['right']} right, {tally['wrong']} wrong, {tally['unscored']} unscored")
+        if args.variant == "deterministic":
+            print(f"  fixed response, no LLM call: {routes['table']}; LLM: {routes['llm']}; skipped by the route step: {routes['skip']}")
         for band, (right, total) in sorted(bands.items()):
             print(f"  confidence {band}: {right}/{total} right")
         if tokens:

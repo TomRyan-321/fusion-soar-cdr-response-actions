@@ -1,13 +1,15 @@
 import json
 
-# Every detection goes to the LLM, with a trimmed CloudTrail event. The only rule here doesn't depend
-# on the detection type: a response action can itself raise a detection (attaching AWSDenyAll fires
-# "admin policy attached to role"), so skip anything CrowdStrike's response role did.
+# Trims the CloudTrail event for the LLM and the case. One rule applies in both variants: a response
+# action can itself raise a detection (attaching AWSDenyAll fires "admin policy attached to role"),
+# so skip anything CrowdStrike's response role did. The deterministic variant also inserts
+# route_table.py below, which gives API calls with one obvious response a fixed answer, no LLM call.
 LONG = 600  # longer request values (policy documents) are cut to this many characters
 
 e = json.loads(r'''${Trigger.Detection.FCS.RawEvent}''')
 ui = e.get("userIdentity") or {}
 caller = ui.get("arn") or ""
+region = e.get("awsRegion") or "us-east-1"
 
 
 def trim(value):
@@ -25,9 +27,11 @@ trimmed = {"eventName": e.get("eventName"), "eventSource": e.get("eventSource"),
            "userIdentity": {k: ui.get(k) for k in ("type", "arn", "userName", "accessKeyId") if ui.get(k)},
            "requestParameters": e.get("requestParameters"), "responseElements": e.get("responseElements")}
 event = json.dumps(trim(trimmed), separators=(",", ":"), ensure_ascii=False)
-region = e.get("awsRegion") or "us-east-1"
+
+# route: table (fixed response below), llm (Charlotte AI picks) or skip (no case).
+route, action, target, detail, port, auto, check = "llm", "", "", "", 0, "no", ""
+# __TABLE__
 if "CrowdStrikeAutomatedResponse" in caller:
-    route, check = "skip", "made by the CrowdStrike response role"
-else:
-    route, check = "llm", ""
-print("|".join([route, region, check]) + "#EVENT#" + event, end="")
+    route, action, target, detail, port, auto, check = "skip", "", "", "", 0, "no", "made by the CrowdStrike response role"
+fields = [route, action, target or "", detail or "", port or 0, region, auto, check]
+print("|".join(str(f).replace("|", "") for f in fields) + "#EVENT#" + event, end="")
